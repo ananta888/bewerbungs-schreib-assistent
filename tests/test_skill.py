@@ -492,6 +492,175 @@ class MatchContractTests(unittest.TestCase):
         self.assertEqual(by_competency["Kafka"]["classification"], "gap")
         self.assertEqual(by_competency["Kafka"]["evidence_claim_ids"], [])
 
+    def test_compound_requirement_keeps_alternatives_and_qualifications(self) -> None:
+        text = (
+            "Mindestens 3 Jahre Softwareentwicklung, durchgängig agentische Entwicklung, "
+            "sehr gute Kenntnisse in Java, TypeScript oder Python sowie SQL und REST "
+            "werden vorausgesetzt."
+        )
+        analysis = analyze_job(
+            {"description": text, "skills": ["Python", "SQL", "Java"]}
+        )
+        requirements = analysis["requirements"]
+        self.assertEqual(len(requirements), 5)
+        self.assertEqual(analysis["open_questions"], [])
+        for item in requirements:
+            self.assertEqual(item["priority"], "must_have")
+            self.assertEqual(item["source_anchor"]["text"], text)
+        candidate = load_yaml(FIXTURES / "valid-candidate.yaml")
+        skill = candidate["skills"][0]
+        skill["name"] = "Python"
+        skill["canonical_name"] = "Python"
+        claim = next(c for c in candidate["claims"] if c["id"] == skill["claim_ids"][0])
+        claim["statement"] = "Python für die Backend-Entwicklung eingesetzt."
+        matrix = build_match_matrix(analysis, candidate, "cover_letter")
+        self.assertEqual(validate_match_matrix(matrix, candidate, "cover_letter"), [])
+        self.assertEqual(matrix["coverage"]["must_have"]["gap"], 4)
+        hit = next(m for m in matrix["matches"] if m["evidence_claim_ids"])
+        self.assertEqual(hit["alternatives"], ["Java", "TypeScript", "Python"])
+        self.assertEqual(hit["matched_skills"], ["Python"])
+        self.assertEqual(hit["classification"], "partial_match")
+        self.assertEqual(hit["supported_wording"], [claim["statement"]])
+        self.assertIn("sehr gute", hit["qualification"])
+        self.assertEqual(hit["source_text"], text)
+
+    def test_requirements_respect_boundaries_aliases_and_document_permissions(
+        self,
+    ) -> None:
+        candidate = load_yaml(FIXTURES / "valid-candidate.yaml")
+        skill = candidate["skills"][0]
+        skill["aliases"] = ["RMQ"]
+        analysis = analyze_job(
+            {"description": "Erfahrung mit RMQ oder Kafka und SQL ist erforderlich."}
+        )
+        matches = build_match_matrix(analysis, candidate, "cv")["matches"]
+        self.assertEqual(
+            [m["classification"] for m in matches], ["direct_match", "gap"]
+        )
+        self.assertEqual(matches[0]["matched_skills"], ["RMQ"])
+        self.assertEqual(matches[1]["competency"], "SQL")
+        claim = next(c for c in candidate["claims"] if c["id"] == skill["claim_ids"][0])
+        claim["allowed_outputs"] = ["cv"]
+        blocked = build_match_matrix(analysis, candidate, "email")["matches"][0]
+        self.assertEqual(blocked["classification"], "gap")
+        self.assertEqual(blocked["supported_wording"], [])
+        skill["status"] = "unverified"
+        self.assertEqual(
+            build_match_matrix(analysis, candidate, "cv")["matches"][0][
+                "classification"
+            ],
+            "gap",
+        )
+
+    def test_duration_and_continuity_are_not_inferred_from_a_skill_name(self) -> None:
+        candidate = load_yaml(FIXTURES / "valid-candidate.yaml")
+        analysis = analyze_job(
+            {
+                "description": "Mindestens 3 Jahre Erfahrung mit RabbitMQ und durchgängig RabbitMQ sind erforderlich."
+            }
+        )
+        matrix = build_match_matrix(analysis, candidate, "cv")
+        self.assertEqual(
+            [m["classification"] for m in matrix["matches"]],
+            ["partial_match", "partial_match"],
+        )
+        self.assertIn("3 Jahre", matrix["matches"][0]["qualification"])
+        self.assertEqual(matrix["matches"][1]["qualification"], "durchgängig")
+
+    def test_same_vacancy_different_profiles_and_professions(self) -> None:
+        vacancy = {
+            "description": "Ihr Profil:\n• Warenannahme oder Inventur\n• Führerschein Klasse B\n• Deutsch\nWir bieten:\n• Obst",
+        }
+        analysis = analyze_job(vacancy)
+        self.assertEqual(
+            [r["normalized_competency"] for r in analysis["requirements"]],
+            ["Warenannahme oder Inventur", "Führerschein Klasse B", "Deutsch"],
+        )
+        other = load_yaml(FIXTURES / "valid-candidate.yaml")
+        self.assertTrue(
+            all(
+                m["classification"] == "gap"
+                for m in build_match_matrix(analysis, other, "cv")["matches"]
+            )
+        )
+        candidate = load_yaml(FIXTURES / "valid-candidate.yaml")
+        candidate["skills"] = []
+        candidate["experience"] = []
+        for index, (collection, field, value) in enumerate(
+            [
+                ("skills", "name", "Inventur"),
+                ("certifications", "name", "Führerschein Klasse B"),
+                ("languages", "language", "Deutsch"),
+            ]
+        ):
+            claim = candidate["claims"][index]
+            claim["statement"] = value
+            candidate[collection] = [
+                {
+                    "id": f"entry-{index}",
+                    field: value,
+                    "status": "user_confirmed",
+                    "claim_ids": [claim["id"]],
+                    "evidence_refs": [],
+                }
+            ]
+        matrix = build_match_matrix(analysis, candidate, "cv")
+        self.assertEqual(
+            [m["classification"] for m in matrix["matches"]], ["direct_match"] * 3
+        )
+        self.assertEqual(matrix["matches"][0]["matched_skills"], ["Inventur"])
+        candidate["certifications"][0]["claim_ids"] = [candidate["claims"][0]["id"]]
+        self.assertEqual(
+            build_match_matrix(analysis, candidate, "cv")["matches"][1][
+                "classification"
+            ],
+            "gap",
+        )
+
+    def test_plain_roles_and_arbitrary_skill_labels(self) -> None:
+        candidate = load_yaml(FIXTURES / "valid-candidate.yaml")
+        candidate["experience"][0]["role"] = "Pflegefachkraft"
+        candidate["claims"][0]["statement"] = "Pflegefachkraft in einer Klinik"
+        candidate["skills"] = []
+        analysis = analyze_job(
+            {
+                "description": "Erfahrung als Pflegefachkraft ist erforderlich. Keine Nachtschicht erforderlich."
+            }
+        )
+        matches = build_match_matrix(analysis, candidate, "cv")["matches"]
+        self.assertEqual(len(matches), 1)
+        self.assertEqual(matches[0]["evidence_claim_ids"], ["claim-role"])
+        self.assertEqual(matches[0]["classification"], "direct_match")
+
+    def test_lists_preserve_compound_roles_and_shared_requirements(self) -> None:
+        analysis = analyze_job(
+            {
+                "description": "Sie haben Erfahrung als Gesundheits- und Krankenpfleger. "
+                "At least 2 years of experience with planning, purchasing, or sales required."
+            }
+        )
+        requirements = analysis["requirements"]
+        self.assertEqual(
+            requirements[0]["normalized_competency"], "Gesundheits- und Krankenpfleger"
+        )
+        self.assertEqual(
+            requirements[1]["alternatives"], ["planning", "purchasing", "sales"]
+        )
+        self.assertEqual(requirements[1]["qualification"], "At least 2 years")
+
+    def test_no_substring_matches_or_invented_questions(self) -> None:
+        candidate = load_yaml(FIXTURES / "valid-candidate.yaml")
+        analysis = analyze_job(
+            {"description": "RabbitMQTools required. Nice-to-have: RabbitMQ."}
+        )
+        matches = build_match_matrix(analysis, candidate, "cv")["matches"]
+        self.assertEqual(
+            [(m["classification"], m["priority"]) for m in matches],
+            [("gap", "must_have"), ("direct_match", "optional")],
+        )
+        self.assertEqual(analysis["open_questions"], [])
+        self.assertEqual(analyze_job({"description": ""})["requirements"], [])
+
     def test_reviewed_transferable_match_requires_publishable_evidence(self) -> None:
         candidate = load_yaml(FIXTURES / "valid-candidate.yaml")
         valid = {

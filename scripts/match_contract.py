@@ -19,36 +19,130 @@ def _slug(value: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", value.casefold()).strip("-") or "requirement"
 
 
+_REQUIREMENT = re.compile(
+    r"\b(?:must|required|mandatory|zwingend|erforderlich|voraussetzung\w*|"
+    r"vorausgesetzt|mindestens|at least)\b",
+    re.IGNORECASE,
+)
+_OPTIONAL = re.compile(
+    r"\b(?:nice[ -]to[ -]have|optional|wünschenswert|von vorteil)\b", re.IGNORECASE
+)
+_SKILL_INTRO = re.compile(
+    r"\b(?:(?P<level>sehr gute|gute|fundierte|vertiefte|ausgezeichnete|"
+    r"excellent|strong|advanced)\s+)?"
+    r"(?:kenntnisse|erfahrung|skills?|experience|knowledge|proficiency)"
+    r"\s+(?:im umgang mit|in|mit|von|als|with|of|as)\s+",
+    re.IGNORECASE,
+)
+_SUFFIX = re.compile(
+    r"\s+(?:(?:ist|sind|wird|werden|is|are)\s+)?(?:zwingend\s+)?"
+    r"(?:erforderlich|vorausgesetzt|voraussetzung|wünschenswert|von vorteil|"
+    r"required|mandatory|optional)$",
+    re.IGNORECASE,
+)
+_QUALIFIER = re.compile(
+    r"^((?:(?:mindestens|at least)\s+)?\d+\+?\s*(?:jahre[n]?|years?)|"
+    r"durchgängig|kontinuierlich|continuous)\s+",
+    re.IGNORECASE,
+)
+_OR = re.compile(r"\s+(?:oder|or)\s+", re.IGNORECASE)
+
+
+def _topics(text: str) -> list[dict[str, Any]]:
+    text = _SUFFIX.sub("", text.strip().rstrip(".!?;"))
+    text = re.sub(
+        r"^(?:sie (?:haben|verfügen über)|du (?:hast|verfügst über)|you (?:must have|have)|requirements?:|anforderungen:)\s+",
+        "",
+        text,
+        flags=re.IGNORECASE,
+    )
+    text = re.sub(r",\s+(?=(?:oder|or)\s)", " ", text, flags=re.IGNORECASE)
+    text = re.sub(
+        r"^(?:nice[ -]to[ -]have|optional|must[ -]have|skills?|kenntnisse|erforderlich)\s*:\s*",
+        "",
+        text,
+        flags=re.IGNORECASE,
+    )
+    topics: list[dict[str, Any]] = []
+    level = ""
+    duration_text = ""
+    for clause in re.split(
+        r";|(?<!-)\s+(?:sowie|und|and|as well as)\s+", text, flags=re.IGNORECASE
+    ):
+        parts = [part.strip() for part in clause.split(",") if part.strip()]
+        group_start = len(parts)
+        if parts and _OR.search(parts[-1]):
+            group_start -= 1
+            while group_start > 0 and not (
+                _SKILL_INTRO.match(parts[group_start])
+                or _QUALIFIER.match(parts[group_start])
+                or _OR.search(parts[group_start - 1])
+            ):
+                group_start -= 1
+        options: list[str] = []
+        for index, part in enumerate(parts):
+            duration = _QUALIFIER.match(part)
+            if duration:
+                level = ""
+                duration_text = duration[1]
+                part = re.sub(
+                    r"^of\s+", "", part[duration.end() :], flags=re.IGNORECASE
+                )
+            intro = _SKILL_INTRO.match(part)
+            if intro:
+                if not duration:
+                    duration_text = ""
+                level = intro[0].strip().rsplit(" ", 1)[0] if intro["level"] else ""
+                part = part[intro.end() :]
+            options.extend(word.strip() for word in _OR.split(part) if word.strip())
+            if group_start <= index < len(parts) - 1:
+                continue
+            if options:
+                topics.append(
+                    {
+                        "normalized_competency": " oder ".join(options),
+                        "alternatives": options,
+                        "qualification": " ".join(filter(None, (duration_text, level))),
+                    }
+                )
+            options = []
+    return topics
+
+
 def analyze_job(job: dict[str, Any]) -> dict[str, Any]:
-    requirements = []
-    for index, skill in enumerate(job.get("skills", [])):
-        text = str(skill).strip()
-        if not text:
-            continue
-        requirements.append(
-            {
-                "id": f"req-{index + 1}-{_slug(text)}",
-                "original_text": text,
-                "normalized_competency": text,
-                "priority": "important",
-                "category": "technology",
-                "source_field": f"skills[{index}]",
-                "inferred": False,
-                "confidence": "explicit",
-            }
-        )
     description = str(job.get("description", ""))
     responsibilities: list[dict[str, Any]] = []
-    known = {item["normalized_competency"].casefold() for item in requirements}
-    for match in re.finditer(r"[^\n.!?]+(?:[.!?]|$)", description):
+    known: set[str] = set()
+    seen: dict[tuple[str, str], dict[str, Any]] = {}
+    in_requirements = False
+    for match in re.finditer(r"[^\n!?]+?(?:[.!?](?=\s|$)|(?=\n)|$)", description):
         sentence = match.group(0).strip()
         if not sentence:
             continue
         folded = sentence.casefold()
+        if re.fullmatch(
+            r"(?:ihr profil|dein profil|das bringst du mit|anforderungen|qualifikationen|requirements|qualifications|your profile):?",
+            folded,
+        ):
+            in_requirements = True
+            continue
+        if sentence.endswith(":") or folded in {
+            "wir bieten",
+            "aufgaben",
+            "benefits",
+            "responsibilities",
+        }:
+            in_requirements = False
+            continue
+        if re.search(
+            r"\b(?:kein(?:e|en|er|es)?|nicht erforderlich|not required|no experience)\b",
+            folded,
+        ):
+            continue
         anchor = {
             "source_field": "description",
-            "start": match.start(),
-            "end": match.end(),
+            "start": match.start() + len(match.group(0)) - len(match.group(0).lstrip()),
+            "end": match.start() + len(match.group(0).rstrip()),
             "text": sentence,
         }
         if re.search(
@@ -61,34 +155,84 @@ def analyze_job(job: dict[str, Any]) -> dict[str, Any]:
                     "confidence": "explicit",
                 }
             )
-        priority = None
-        if re.search(
-            r"\b(must|required|mandatory|zwingend|erforderlich|voraussetzung)\w*",
+        if _REQUIREMENT.search(sentence):
+            priority = "must_have"
+        elif _OPTIONAL.search(sentence):
+            priority = "optional"
+        elif in_requirements or re.search(
+            r"\b(kenntnisse|experience|erfahrung|skills?|proficiency|knowledge|requirements?|anforderungen)\b",
             folded,
         ):
-            priority = "must_have"
-        elif re.search(
-            r"\b(nice[ -]to[ -]have|optional|wünschenswert|von vorteil)\b", folded
-        ):
-            priority = "optional"
-        elif re.search(r"\b(kenntnisse|experience|erfahrung|skills?)\b", folded):
             priority = "important"
-        if priority and sentence.casefold() not in known:
-            requirements.append(
+        else:
+            continue
+        for topic in _topics(sentence.lstrip("-–—*•· \t")):
+            key = (
+                topic["normalized_competency"].casefold(),
+                topic["qualification"].casefold(),
+            )
+            if key in seen:
+                existing = seen[key]
+                if priority == "must_have" or (
+                    priority == "important" and existing["priority"] == "optional"
+                ):
+                    existing.update(
+                        priority=priority, original_text=sentence, source_anchor=anchor
+                    )
+                continue
+            requirement = {
+                **topic,
+                "original_text": sentence,
+                "priority": priority,
+                "category": "explicit_statement",
+                "source_field": "description",
+                "source_anchor": anchor,
+                "inferred": False,
+                "confidence": "explicit",
+                "user_reviewable": True,
+            }
+            seen[key] = requirement
+            known.update(name.casefold() for name in topic["alternatives"])
+    explicit_skills = []
+    for index, skill in enumerate(job.get("skills", [])):
+        text = str(skill).strip()
+        if not text:
+            continue
+        for topic in _topics(text):
+            names = {name.casefold() for name in topic["alternatives"]}
+            if names <= known:
+                duplicate = seen.pop(
+                    (
+                        topic["normalized_competency"].casefold(),
+                        topic["qualification"].casefold(),
+                    ),
+                    None,
+                )
+                if duplicate:
+                    explicit_skills.append(
+                        {
+                            **duplicate,
+                            "original_text": text,
+                            "source_field": f"skills[{index}]",
+                            "category": "technology",
+                        }
+                    )
+                continue
+            explicit_skills.append(
                 {
-                    "id": f"req-{len(requirements) + 1}-{_slug(sentence[:48])}",
-                    "original_text": sentence,
-                    "normalized_competency": sentence,
-                    "priority": priority,
-                    "category": "explicit_statement",
-                    "source_field": "description",
-                    "source_anchor": anchor,
+                    **topic,
+                    "original_text": text,
+                    "priority": "important",
+                    "category": "technology",
+                    "source_field": f"skills[{index}]",
                     "inferred": False,
                     "confidence": "explicit",
-                    "user_reviewable": True,
                 }
             )
-            known.add(sentence.casefold())
+            known.update(names)
+    requirements = explicit_skills + list(seen.values())
+    for index, item in enumerate(requirements, 1):
+        item["id"] = f"req-{index}-{_slug(item['normalized_competency'][:48])}"
     source_hash = hashlib.sha256(
         json.dumps(job, ensure_ascii=False, sort_keys=True).encode("utf-8")
     ).hexdigest()
@@ -120,9 +264,7 @@ def analyze_job(job: dict[str, Any]) -> dict[str, Any]:
             "language": {"value": job.get("language"), "source_field": "language"},
         },
         "company_context": [],
-        "open_questions": ["Prioritäten der expliziten Skills prüfen."]
-        if requirements
-        else ["Stellenanforderungen manuell ergänzen."],
+        "open_questions": [],
     }
 
 
@@ -156,25 +298,68 @@ def build_match_matrix(
         ]
         for name in names:
             if name:
-                skill_claims[str(name).casefold()] = allowed_ids
+                skill_claims.setdefault(str(name).strip().casefold(), []).extend(
+                    allowed_ids
+                )
+    for collection, field in (
+        ("experience", "role"),
+        ("certifications", "name"),
+        ("education", "name"),
+        ("languages", "language"),
+    ):
+        for record in candidate.get(collection, []):
+            value = record.get(field)
+            if (
+                record.get("status") not in PUBLISHABLE_STATUSES
+                or not isinstance(value, str)
+                or not value.strip()
+            ):
+                continue
+            name = value.strip().casefold()
+            pattern = re.compile(r"(?<!\w)" + re.escape(name) + r"(?!\w)")
+            for claim_id in record.get("claim_ids", []):
+                if claim_id in claims and pattern.search(
+                    claims[claim_id]["statement"].casefold()
+                ):
+                    skill_claims.setdefault(name, []).append(claim_id)
     matches = []
     for requirement in job_analysis.get("requirements", []):
         competency = str(requirement.get("normalized_competency", ""))
-        evidence = skill_claims.get(competency.casefold(), [])
+        alternatives = requirement.get("alternatives") or [competency]
+        matched = [name for name in alternatives if skill_claims.get(name.casefold())]
+        evidence = list(
+            dict.fromkeys(
+                cid for name in matched for cid in skill_claims[name.casefold()]
+            )
+        )
+        qualification = requirement.get("qualification", "")
+        classification = "gap"
+        if evidence:
+            classification = "partial_match" if qualification else "direct_match"
         matches.append(
             {
                 "requirement_id": requirement.get("id"),
                 "competency": competency,
                 "priority": requirement.get("priority", "important"),
-                "classification": "direct_match" if evidence else "gap",
+                "classification": classification,
+                "alternatives": alternatives,
+                "matched_skills": matched,
+                "qualification": qualification,
+                "source_text": requirement.get("source_anchor", {}).get(
+                    "text", requirement.get("original_text", competency)
+                ),
                 "evidence_claim_ids": evidence,
                 "supported_wording": [claims[item]["statement"] for item in evidence],
                 "forbidden_wording": []
                 if evidence
                 else [f"Erfahrung mit {competency}"],
-                "rationale": "Expliziter publizierbarer Skill-Claim."
-                if evidence
-                else "Keine zulässige Evidence im Kandidatenprofil.",
+                "rationale": (
+                    f"Belegt: {', '.join(matched)}. Offen: {qualification}."
+                    if classification == "partial_match"
+                    else f"Im Profil belegt: {', '.join(matched)}."
+                    if evidence
+                    else "Kein freigegebener Profilbeleg für dieses Dokument."
+                ),
             }
         )
     coverage: dict[str, dict[str, int]] = {}
