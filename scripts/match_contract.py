@@ -55,6 +55,12 @@ _PROFILE_SECTION = re.compile(
     r"anforderungen|qualifikationen|requirements|qualifications|your profile|what you bring):?$",
     re.IGNORECASE,
 )
+_TASK_SECTION = re.compile(
+    r"(?:(?:(?:deine|ihre|unsere) )?(?:aufgaben|tätigkeiten|aufgabengebiet|aufgabenbereich|verantwortlichkeiten)|"
+    r"(?:was|das) (?:du machst|sie machen|du tun wirst)|"
+    r"(?:(?:your|key|main) )?(?:responsibilities|tasks|duties)|what you will do|what you'll do)",
+    re.IGNORECASE,
+)
 _END_SECTION = re.compile(
     r"^(?:(?:unser|dein|ihr) (?:angebot|vorteile|benefits)|(?:unsere|deine|ihre) (?:leistungen|vorteile|benefits)|"
     r"(?:(?:das|was) )?(?:wir bieten(?: dir| ihnen)?|bieten wir(?: dir| ihnen)?|erwartet dich|dich erwartet)|"
@@ -249,6 +255,7 @@ def analyze_job(job: dict[str, Any]) -> dict[str, Any]:
     known: set[str] = set()
     seen: dict[tuple[str, str], dict[str, Any]] = {}
     in_requirements = False
+    in_tasks = False
     outside_profile = False
     segmented = re.sub(
         r"\b(?:z\.\s*b\.|e\.\s*g\.|i\.\s*e\.)",
@@ -261,23 +268,21 @@ def analyze_job(job: dict[str, Any]) -> dict[str, Any]:
         if not sentence:
             continue
         folded = sentence.casefold()
-        heading = folded.lstrip("-–—*•·# \t")
+        heading = folded.strip("-–—*•·#_ \t").rstrip(":").rstrip("*_ \t")
         if _PROFILE_SECTION.fullmatch(heading):
             in_requirements = True
+            in_tasks = False
             outside_profile = False
             continue
         if _END_SECTION.match(heading) or re.match(
             r"^(?:wir bieten (?:dir|ihnen)|we offer)\b", heading
         ):
             in_requirements = False
+            in_tasks = False
             outside_profile = True
             continue
-        if heading.rstrip(":") in {
-            "aufgaben",
-            "deine aufgaben",
-            "ihre aufgaben",
-            "responsibilities",
-        }:
+        if _TASK_SECTION.fullmatch(heading):
+            in_tasks = True
             in_requirements = False
             outside_profile = False
             continue
@@ -294,7 +299,7 @@ def analyze_job(job: dict[str, Any]) -> dict[str, Any]:
             "end": match.start() + len(match.group(0).rstrip()),
             "text": sentence,
         }
-        if re.search(
+        if in_tasks or re.search(
             r"\b(aufgabe|responsibilit|du wirst|you will|zuständig)\w*", folded
         ):
             responsibilities.append(
@@ -308,14 +313,36 @@ def analyze_job(job: dict[str, Any]) -> dict[str, Any]:
             priority = "must_have"
         elif _OPTIONAL.search(sentence):
             priority = "optional"
-        elif in_requirements or re.search(
-            r"\b(kenntnisse|experience|erfahrung|skills?|proficiency|knowledge|requirements?|anforderungen)\b",
-            folded,
+        elif (
+            in_requirements
+            or in_tasks
+            or re.search(
+                r"\b(kenntnisse|experience|erfahrung|skills?|proficiency|knowledge|requirements?|anforderungen)\b",
+                folded,
+            )
         ):
             priority = "important"
         else:
             continue
-        for topic in _topics(sentence.lstrip("-–—*•· \t")):
+        content = sentence.lstrip("-–—*•· \t").strip("*_ \t").rstrip(".!?;")
+        if not content:
+            continue
+        if in_tasks or re.search(
+            r"\b(?:verhandlungssicher|fließend|fluent)$|"
+            r"\bund (?:der|dem|den|die)\b|\bin (?:der|dem) \w+ und \w+ (?:von|der|des)\b",
+            content,
+            re.IGNORECASE,
+        ):
+            topics = [
+                {
+                    "normalized_competency": content,
+                    "alternatives": [content],
+                    "qualification": "",
+                }
+            ]
+        else:
+            topics = _topics(content)
+        for topic in topics:
             key = (
                 topic["normalized_competency"].casefold(),
                 topic["qualification"].casefold(),

@@ -74,6 +74,49 @@ class RequirementSectionsTest(unittest.TestCase):
         )
         self.assertEqual(items[1]["qualification"], "Fundiertes Wissen")
 
+    def test_markdown_sections_resume_after_employer_intro_and_keep_task_anchors(self):
+        description = (
+            "Über uns\nEin kleines Team mit langjähriger Erfahrung.\n"
+            "**Deine Aufgaben:**\n• Planung und Durchführung von Schulungen\n"
+            "• Beratung von Kundinnen und Kunden\n"
+            "### __Deine Qualifikationen__:\n• Erfahrung mit Erwachsenenbildung\n"
+            "• Deutsch und Englisch verhandlungssicher\n"
+            "• Erfahrung in der Planung und Umsetzung von Projekten\n"
+            "• Freude am Kontakt und der Beratung\n"
+            "**Unser Angebot:**\n• Fortbildung und Urlaub\nKontakt\nInteressiert?"
+        )
+        analysis = analyze_job({"description": description, "skills": ["portal-tag"]})
+        items = analysis["requirements"]
+        self.assertEqual(
+            [x["normalized_competency"] for x in items],
+            [
+                "portal-tag",
+                "Planung und Durchführung von Schulungen",
+                "Beratung von Kundinnen und Kunden",
+                "Erwachsenenbildung",
+                "Deutsch und Englisch verhandlungssicher",
+                "Erfahrung in der Planung und Umsetzung von Projekten",
+                "Freude am Kontakt und der Beratung",
+            ],
+        )
+        self.assertEqual(len(analysis["responsibilities"]), 2)
+        for item in items[1:]:
+            anchor = item["source_anchor"]
+            self.assertEqual(
+                description[anchor["start"] : anchor["end"]], anchor["text"]
+            )
+
+    def test_english_sections_and_markdown_bullets(self):
+        items = topics(
+            "About us\nCompany profile\n## **Your responsibilities**\n"
+            "- **Prepare monthly reports**\n**Qualifications:**\n- Attention to detail\n"
+            "**What we offer**\n- Unlimited holidays"
+        )
+        self.assertEqual(
+            [x["normalized_competency"] for x in items],
+            ["Prepare monthly reports", "Attention to detail"],
+        )
+
     def test_requirements_end_before_benefits_and_contacts(self):
         items = topics(
             "Dein Profil\n"
