@@ -1,6 +1,8 @@
 import unittest
+from pathlib import Path
 
-from scripts.match_contract import analyze_job
+from scripts.common import load_yaml
+from scripts.match_contract import analyze_job, build_match_matrix
 
 
 def topics(text, skills=None):
@@ -8,6 +10,70 @@ def topics(text, skills=None):
 
 
 class RequirementSectionsTest(unittest.TestCase):
+    def test_connected_clauses_stay_intact_and_examples_are_alternatives(self):
+        items = topics(
+            "Dein Profil\n"
+            "Du hast Erfahrung mit Wartung und bist motiviert, Anlagen, insbesondere Pumpen, zu betreiben.\n"
+            "Du bringst praktische Erfahrung mit A oder B (C) mit und bist mit modernen Verfahren wie X, Y und Z vertraut.\n"
+            "Du bringst Berufserfahrung in der Planung und im Betrieb sowie fundierte Kenntnisse in Holz und Metall mit."
+        )
+        self.assertEqual(
+            [x["normalized_competency"] for x in items],
+            [
+                "Wartung",
+                "Anlagen, insbesondere Pumpen, betreiben",
+                "A oder B (C)",
+                "Verfahren (z. B. X, Y, Z)",
+                "Berufserfahrung in der Planung und im Betrieb",
+                "Holz",
+                "Metall",
+            ],
+        )
+        self.assertEqual(items[3]["alternatives"], ["X", "Y", "Z"])
+        self.assertIn("wie X, Y und Z", items[3]["source_anchor"]["text"])
+        self.assertEqual(items[-1]["qualification"], "fundierte Kenntnisse")
+
+    def test_compound_and_detail_evidence_is_scoped_and_conservative(self):
+        candidate = load_yaml(Path(__file__).parent / "fixtures/valid-candidate.yaml")
+        skill = candidate["skills"][0]
+        skill["name"] = "XYZ-Kontextsystem"
+        claim = next(c for c in candidate["claims"] if c["id"] == skill["claim_ids"][0])
+        claim["statement"] = "XYZ-Kontextsystem"
+        claim["allowed_outputs"] = ["cv"]
+        analysis = analyze_job({"skills": ["XYZ", "XY", "XYZ-Architekturen"]})
+        matches = build_match_matrix(analysis, candidate, "cv")["matches"]
+        self.assertEqual(
+            [m["classification"] for m in matches],
+            ["partial_match", "gap", "partial_match"],
+        )
+        self.assertEqual(matches[0]["evidence_claim_ids"], [claim["id"]])
+        self.assertTrue(
+            all(
+                m["classification"] == "gap"
+                for m in build_match_matrix(analysis, candidate, "email")["matches"]
+            )
+        )
+        skill["status"] = "unverified"
+        self.assertTrue(
+            all(
+                m["classification"] == "gap"
+                for m in build_match_matrix(analysis, candidate, "cv")["matches"]
+            )
+        )
+
+    def test_portal_title_tags_and_proficiency_are_distinct(self):
+        job = {
+            "title": "AI Engineer (m/w/d)",
+            "description": "Dein Profil\nFundiertes Wissen in Generative AI und Statistik.",
+            "skills": ["ki-engineer", "Planung"],
+        }
+        items = analyze_job(job)["requirements"]
+        self.assertEqual(
+            [x["normalized_competency"] for x in items],
+            ["Planung", "Generative AI", "Statistik"],
+        )
+        self.assertEqual(items[1]["qualification"], "Fundiertes Wissen")
+
     def test_requirements_end_before_benefits_and_contacts(self):
         items = topics(
             "Dein Profil\n"

@@ -29,9 +29,9 @@ _OPTIONAL = re.compile(
     re.IGNORECASE,
 )
 _SKILL_INTRO = re.compile(
-    r"\b(?:(?P<level>sehr gute|gute|fundierte|vertiefte|ausgezeichnete|"
+    r"\b(?:(?P<level>sehr gute|gute|fundiertes?|vertiefte|ausgezeichnete|"
     r"excellent|strong|advanced)\s+)?"
-    r"(?:kenntnisse|erfahrung|skills?|experience|knowledge|proficiency)"
+    r"(?:kenntnisse|wissen|erfahrung|skills?|experience|knowledge|proficiency)"
     r"\s+(?:im umgang mit|in|mit|von|als|with|of|as)\s+",
     re.IGNORECASE,
 )
@@ -78,7 +78,7 @@ def _topic_parts(text: str) -> list[tuple[list[str], list[str]]]:
     text = re.sub(
         r"^(?:idealerweise\s+)?(?:du bringst|du hast|sie bringen|sie haben|"
         r"verfügst du über|verfügen sie über|du verfügst über|sie verfügen über)\s+"
-        r"(?=(?:[\w-]+ ){0,2}(?:kenntnisse|erfahrung)\b)",
+        r"(?=(?:[\w-]+ ){0,2}(?:kenntnisse|berufserfahrung|erfahrung)\b)",
         "",
         text,
         flags=re.IGNORECASE,
@@ -136,6 +136,49 @@ def _topic_parts(text: str) -> list[tuple[list[str], list[str]]]:
 
 def _topics(text: str) -> list[dict[str, Any]]:
     text = _SUFFIX.sub("", text.strip().rstrip(".!?;"))
+    if re.match(r"^(?:du bringst|sie bringen) ", text, re.IGNORECASE):
+        text = re.sub(r" mit$", "", text, flags=re.IGNORECASE)
+    text = re.sub(r", (von der .+ bis zum .+)$", r" (\1)", text, flags=re.IGNORECASE)
+    clauses = re.split(
+        r"\s+(?:und|sowie)\s+(?=(?:bist|sind Sie|du bist|du hast|bringst du|"
+        r"(?:fundierte|sehr gute|gute|vertiefte) Kenntnisse in)\b)",
+        text,
+        flags=re.IGNORECASE,
+    )
+    if len(clauses) > 1:
+        return [topic for clause in clauses for topic in _topics(clause)]
+    action = re.fullmatch(
+        r"(?:(?:du )?bist|sie sind|sind sie) (?:motiviert|bereit|in der Lage),?\s+(.+) zu (\w+)",
+        text,
+        re.IGNORECASE,
+    )
+    if action:
+        label = f"{action[1]} {action[2]}"
+        return [
+            {
+                "normalized_competency": label,
+                "alternatives": [label],
+                "qualification": "",
+            }
+        ]
+    examples = re.fullmatch(
+        r"(?:(?:du )?bist|sie sind|sind sie) mit (?:modernen )?(.+?) wie (.+) vertraut",
+        text,
+        re.IGNORECASE,
+    )
+    if examples:
+        names = [
+            name for topic in _topics(examples[2]) for name in topic["alternatives"]
+        ]
+        if names:
+            return [
+                {
+                    "normalized_competency": f"{examples[1]} (z. B. {', '.join(names)})",
+                    "alternatives": names,
+                    "qualification": "Vertrautheit mit " + examples[1],
+                }
+            ]
+    text = re.sub(r"^bist mit ", "Du bist mit ", text, flags=re.IGNORECASE)
     text = re.sub(
         r"^(?:sie (?:haben|verfügen über)|du (?:hast|verfügst über)|you (?:must have|have)|requirements?:|anforderungen:)\s+",
         "",
@@ -299,10 +342,25 @@ def analyze_job(job: dict[str, Any]) -> dict[str, Any]:
             }
             seen[key] = requirement
             known.update(name.casefold() for name in topic["alternatives"])
+
+    def title_words(value: str) -> list[str]:
+        return [
+            "ki" if word == "ai" else word
+            for word in re.findall(r"\w+", value.casefold())
+        ]
+
+    title = title_words(
+        re.sub(
+            r"\s*[\[(][mwdx/ *-]+[\])]\s*$",
+            "",
+            str(job.get("title", "")),
+            flags=re.IGNORECASE,
+        )
+    )
     explicit_skills = []
     for index, skill in enumerate(job.get("skills", [])):
         text = str(skill).strip()
-        if not text:
+        if not text or ("-" in text and title_words(text) == title and len(title) > 1):
             continue
         for topic in _topics(text):
             names = {name.casefold() for name in topic["alternatives"]}
@@ -428,6 +486,42 @@ def build_match_matrix(
                     claims[claim_id]["statement"].casefold()
                 ):
                     skill_claims.setdefault(name, []).append(claim_id)
+    contextual: dict[str, list[str]] = {}
+    for collection in ("skills", "experience", "projects"):
+        for record in candidate.get(collection, []):
+            if record.get("status") not in PUBLISHABLE_STATUSES:
+                continue
+            for cid in record.get("claim_ids", []):
+                if cid not in claims:
+                    continue
+                if collection != "skills" and claims[cid].get("category") in {
+                    "skill",
+                    "technology",
+                    "profile",
+                }:
+                    continue
+                statement = claims[cid]["statement"].casefold()
+                if re.search(
+                    r"\b(?:kein\w*|nicht|ohne|never|not|no|without)\b", statement
+                ):
+                    continue
+                for token in re.findall(
+                    r"(?<![\w+#])[\w]{3,}(?:\+\+|#)?(?![\w+#])", statement
+                ):
+                    if token not in {
+                        "name",
+                        "details",
+                        "role",
+                        "company",
+                        "und",
+                        "mit",
+                        "von",
+                        "für",
+                        "der",
+                        "die",
+                        "das",
+                    }:
+                        contextual.setdefault(token, []).append(cid)
     matches = []
     for requirement in job_analysis.get("requirements", []):
         competency = str(requirement.get("normalized_competency", ""))
@@ -444,6 +538,18 @@ def build_match_matrix(
             classification = "partial_match" if qualification else "direct_match"
         topic = candidate.get("case_topics", {}).get(requirement.get("id"), {})
         note = ""
+        if not evidence:
+            for alternative in alternatives:
+                key = alternative.casefold()
+                if not re.fullmatch(r"[\w+#]+(?:-[\w+#]+)*", key):
+                    continue
+                prefix = key.split("-")[0]
+                ids = contextual.get(prefix, []) if len(prefix) >= 3 else []
+                if ids:
+                    evidence = list(dict.fromkeys(ids))[:4]
+                    classification = "partial_match"
+                    note = "Verwandter Profilbeleg. Nur die belegte Tätigkeit verwenden, keine weitere Qualifikation ableiten."
+                    break
         if topic.get("output_type") == output_type and topic.get("claim_id") in claims:
             if topic["claim_id"] not in evidence:
                 evidence.append(topic["claim_id"])
