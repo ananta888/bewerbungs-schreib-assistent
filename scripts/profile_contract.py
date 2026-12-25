@@ -2,11 +2,14 @@ from __future__ import annotations
 
 import argparse
 import copy
+import hashlib
 import json
 import re
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
+
+import yaml
 
 try:
     from .common import format_errors, load_yaml, validate_candidate
@@ -429,6 +432,63 @@ def add_import_proposals(
         }
 
 
+def case_profile(candidate_path: str | Path, answers: list, output_type: str) -> dict:
+    candidate = load_yaml(candidate_path)
+    if (
+        validate_candidate(candidate)
+        or output_type not in OUTPUT_TYPES
+        or not isinstance(answers, list)
+        or len(answers) > 100
+    ):
+        raise ValueError("Invalid case profile")
+    allowed = {
+        item["id"]
+        for item in candidate["claims"]
+        if item.get("status") in PUBLISHABLE_STATUSES
+        and item.get("category") != "profile"
+        and output_type in item.get("allowed_outputs", [])
+    }
+    topics = {}
+    for answer in answers:
+        if not isinstance(answer, dict) or not answer:
+            raise ValueError("Invalid topic")
+        key = answer.get("requirementId")
+        mode = answer.get("mode")
+        if (
+            not isinstance(key, str)
+            or not re.fullmatch(r"req-\d+-[a-z0-9-]+", key)
+            or key in topics
+        ):
+            raise ValueError("Invalid requirement")
+        if mode == "link":
+            claim_id = answer.get("claimId")
+            if not isinstance(claim_id, str) or claim_id not in allowed:
+                raise ValueError("Claim not allowed for this document")
+        elif mode in ("add", "partial"):
+            statement = answer.get("statement")
+            if not isinstance(statement, str) or not 1 <= len(statement.strip()) <= 500:
+                raise ValueError("Invalid user statement")
+            digest = hashlib.sha256((key + "|" + statement).encode()).hexdigest()
+            claim_id = "claim-case-" + digest[:24]
+            candidate["claims"].append(
+                {
+                    "id": claim_id,
+                    "category": "experience",
+                    "statement": statement.strip(),
+                    "status": "user_confirmed",
+                    "evidence_refs": [],
+                    "allowed_outputs": [output_type],
+                }
+            )
+        else:
+            raise ValueError("Invalid topic choice")
+        topics[key] = {"mode": mode, "claim_id": claim_id, "output_type": output_type}
+    candidate["case_topics"] = topics
+    if validate_candidate(candidate):
+        raise ValueError("Invalid case claims")
+    return candidate
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Safe candidate profile read and patch contract"
@@ -439,6 +499,11 @@ def main() -> int:
     evidence = subparsers.add_parser("evidence")
     evidence.add_argument("--candidate", required=True)
     evidence.add_argument("--output-type", required=True, choices=sorted(OUTPUT_TYPES))
+    scoped = subparsers.add_parser("case-profile")
+    scoped.add_argument("--candidate", required=True)
+    scoped.add_argument("--answers", required=True)
+    scoped.add_argument("--output-type", required=True, choices=sorted(OUTPUT_TYPES))
+    scoped.add_argument("--output", required=True)
     patch = subparsers.add_parser("patch")
     patch.add_argument("--candidate", required=True)
     patch.add_argument("--operations", required=True)
@@ -455,6 +520,12 @@ def main() -> int:
             result = profile_summary(args.candidate)
         elif args.command == "evidence":
             result = profile_evidence(args.candidate, args.output_type)
+        elif args.command == "case-profile":
+            answers = json.loads(Path(args.answers).read_text(encoding="utf-8"))
+            candidate = case_profile(args.candidate, answers, args.output_type)
+            with Path(args.output).open("x", encoding="utf-8") as target:
+                yaml.safe_dump(candidate, target, allow_unicode=True, sort_keys=False)
+            result = {"status": "created"}
         elif args.command == "patch":
             operations = json.loads(Path(args.operations).read_text(encoding="utf-8"))
             if not isinstance(operations, list):

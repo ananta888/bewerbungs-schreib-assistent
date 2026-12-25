@@ -336,6 +336,21 @@ def build_match_matrix(
         classification = "gap"
         if evidence:
             classification = "partial_match" if qualification else "direct_match"
+        topic = candidate.get("case_topics", {}).get(requirement.get("id"), {})
+        note = ""
+        if topic.get("output_type") == output_type and topic.get("claim_id") in claims:
+            if topic["claim_id"] not in evidence:
+                evidence.append(topic["claim_id"])
+            if topic.get("mode") == "link":
+                classification = "transferable_match"
+                note = "Zugeordneter Profilbeleg. Nur den belegten Wortlaut verwenden."
+            else:
+                classification = "partial_match"
+                note = "Eigene Angabe für dieses Dokument. Keine weiteren Kenntnisse oder Zeiträume ableiten."
+                if topic.get("mode") == "partial":
+                    note += (
+                        " Nur Teilerfahrung, keine vollständige Erfüllung behaupten."
+                    )
         matches.append(
             {
                 "requirement_id": requirement.get("id"),
@@ -353,7 +368,8 @@ def build_match_matrix(
                 "forbidden_wording": []
                 if evidence
                 else [f"Erfahrung mit {competency}"],
-                "rationale": (
+                "rationale": note
+                or (
                     f"Belegt: {', '.join(matched)}. Offen: {qualification}."
                     if classification == "partial_match"
                     else f"Im Profil belegt: {', '.join(matched)}."
