@@ -25,7 +25,8 @@ _REQUIREMENT = re.compile(
     re.IGNORECASE,
 )
 _OPTIONAL = re.compile(
-    r"\b(?:nice[ -]to[ -]have|optional|wünschenswert|von vorteil)\b", re.IGNORECASE
+    r"\b(?:nice[ -]to[ -]have|optional|wünschenswert|idealerweise|ideally|von vorteil)\b",
+    re.IGNORECASE,
 )
 _SKILL_INTRO = re.compile(
     r"\b(?:(?P<level>sehr gute|gute|fundierte|vertiefte|ausgezeichnete|"
@@ -48,6 +49,91 @@ _QUALIFIER = re.compile(
 _OR = re.compile(r"\s+(?:oder|or)\s+", re.IGNORECASE)
 
 
+_PROFILE_SECTION = re.compile(
+    r"(?:(?:dein|ihr|euer) profil|(?:deine|ihre|unsere) (?:qualifikationen|anforderungen|stärken)|"
+    r"(?:das|was) (?:bringst du mit|du mitbringst|bringen sie mit|sie mitbringen|wir erwarten)|"
+    r"anforderungen|qualifikationen|requirements|qualifications|your profile|what you bring):?$",
+    re.IGNORECASE,
+)
+_END_SECTION = re.compile(
+    r"^(?:(?:unser|dein|ihr) (?:angebot|vorteile|benefits)|(?:unsere|deine|ihre) (?:leistungen|vorteile|benefits)|"
+    r"(?:(?:das|was) )?(?:wir bieten(?: dir| ihnen)?|bieten wir(?: dir| ihnen)?|erwartet dich|dich erwartet)|"
+    r"benefits|what we offer|our offer|why join us|perks|kontakt|interessiert|jetzt bewerben|"
+    r"bewerbung|über uns|about us|how to apply|ansprechpartner)(?:\s*[:!?–-]|\s*$)",
+    re.IGNORECASE,
+)
+
+
+def _topic_parts(text: str) -> list[tuple[list[str], list[str]]]:
+    text = text.replace("\x00", " ")
+    text = re.sub(
+        r"^(?:du bist|sie sind) mit (.+) vertraut$",
+        r"Kenntnisse in \1",
+        text,
+        flags=re.IGNORECASE,
+    )
+    text = re.sub(
+        r"^(du bringst|sie bringen) (.+) mit$", r"\1 \2", text, flags=re.IGNORECASE
+    )
+    text = re.sub(
+        r"^(?:idealerweise\s+)?(?:du bringst|du hast|sie bringen|sie haben|"
+        r"verfügst du über|verfügen sie über|du verfügst über|sie verfügen über)\s+"
+        r"(?=(?:[\w-]+ ){0,2}(?:kenntnisse|erfahrung)\b)",
+        "",
+        text,
+        flags=re.IGNORECASE,
+    )
+    text = re.sub(
+        r"^(?:praktische|einschlägige) (?=erfahrung mit )",
+        "",
+        text,
+        flags=re.IGNORECASE,
+    )
+    if re.search(
+        r"\b(?:deutsch|englisch|[a-zäöüß]+isch)kenntnisse\b", text, re.IGNORECASE
+    ):
+        parts = re.split(
+            r"\s+(?:und|sowie)\s+(?=(?:\w+ ){0,2}\w+kenntnisse\b)",
+            text,
+            flags=re.IGNORECASE,
+        )
+        return [([part], []) for part in parts]
+    if re.search(
+        r"\bund (?:im |in der |in den |beim |bei der |am )", text, re.IGNORECASE
+    ):
+        return [([text], [])]
+    if not (_SKILL_INTRO.match(text) or _QUALIFIER.match(text)) and (
+        re.match(r"^(?:du|sie|you|wir|eine?|einen|idealerweise)\b", text, re.IGNORECASE)
+        or re.search(
+            r"\b(?:zu \w+|werden|kannst|können|haben|sind|bist|abgeschlossen)$",
+            text,
+            re.IGNORECASE,
+        )
+    ):
+        return [([text], [])]
+    protected: list[str] = []
+
+    def protect(match: re.Match) -> str:
+        protected.append(match[0])
+        return f"\x00{len(protected) - 1}\x00"
+
+    masked = re.sub(
+        r"\([^()]*\)|\[[^\[\]]*\]|\bWort und Schrift\b",
+        protect,
+        text,
+        flags=re.IGNORECASE,
+    )
+    if "(" in masked or "[" in masked:
+        return [([text], [])]
+    result = []
+    for clause in re.split(
+        r";|(?<!-)\s+(?:sowie|und|and|as well as)\s+", masked, flags=re.IGNORECASE
+    ):
+        parts = [part.strip() for part in clause.split(",") if part.strip()]
+        result.append((parts, protected))
+    return result
+
+
 def _topics(text: str) -> list[dict[str, Any]]:
     text = _SUFFIX.sub("", text.strip().rstrip(".!?;"))
     text = re.sub(
@@ -66,10 +152,7 @@ def _topics(text: str) -> list[dict[str, Any]]:
     topics: list[dict[str, Any]] = []
     level = ""
     duration_text = ""
-    for clause in re.split(
-        r";|(?<!-)\s+(?:sowie|und|and|as well as)\s+", text, flags=re.IGNORECASE
-    ):
-        parts = [part.strip() for part in clause.split(",") if part.strip()]
+    for parts, protected in _topic_parts(text):
         group_start = len(parts)
         if parts and _OR.search(parts[-1]):
             group_start -= 1
@@ -94,7 +177,15 @@ def _topics(text: str) -> list[dict[str, Any]]:
                     duration_text = ""
                 level = intro[0].strip().rsplit(" ", 1)[0] if intro["level"] else ""
                 part = part[intro.end() :]
-            options.extend(word.strip() for word in _OR.split(part) if word.strip())
+            for word in _OR.split(part):
+                if word.strip():
+                    options.append(
+                        re.sub(
+                            r"\x00(\d+)\x00",
+                            lambda m, values=protected: values[int(m[1])],
+                            word.strip(),
+                        )
+                    )
             if group_start <= index < len(parts) - 1:
                 continue
             if options:
@@ -115,24 +206,39 @@ def analyze_job(job: dict[str, Any]) -> dict[str, Any]:
     known: set[str] = set()
     seen: dict[tuple[str, str], dict[str, Any]] = {}
     in_requirements = False
-    for match in re.finditer(r"[^\n!?]+?(?:[.!?](?=\s|$)|(?=\n)|$)", description):
-        sentence = match.group(0).strip()
+    outside_profile = False
+    segmented = re.sub(
+        r"\b(?:z\.\s*b\.|e\.\s*g\.|i\.\s*e\.)",
+        lambda m: m[0].replace(".", "·"),
+        description,
+        flags=re.IGNORECASE,
+    )
+    for match in re.finditer(r"[^\n!?]+?(?:[.!?](?=\s|$)|(?=\n)|$)", segmented):
+        sentence = description[match.start() : match.end()].strip()
         if not sentence:
             continue
         folded = sentence.casefold()
-        if re.fullmatch(
-            r"(?:ihr profil|dein profil|das bringst du mit|anforderungen|qualifikationen|requirements|qualifications|your profile):?",
-            folded,
-        ):
+        heading = folded.lstrip("-–—*•·# \t")
+        if _PROFILE_SECTION.fullmatch(heading):
             in_requirements = True
+            outside_profile = False
             continue
-        if sentence.endswith(":") or folded in {
-            "wir bieten",
+        if _END_SECTION.match(heading) or re.match(
+            r"^(?:wir bieten (?:dir|ihnen)|we offer)\b", heading
+        ):
+            in_requirements = False
+            outside_profile = True
+            continue
+        if heading.rstrip(":") in {
             "aufgaben",
-            "benefits",
+            "deine aufgaben",
+            "ihre aufgaben",
             "responsibilities",
         }:
             in_requirements = False
+            outside_profile = False
+            continue
+        if outside_profile or sentence.endswith(":"):
             continue
         if re.search(
             r"\b(?:kein(?:e|en|er|es)?|nicht erforderlich|not required|no experience)\b",
